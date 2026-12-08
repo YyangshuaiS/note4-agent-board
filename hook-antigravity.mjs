@@ -40,6 +40,27 @@ function decodeBody(buf) {
   }
 }
 
+function isOutsideWorkspace(filePath, workspacePaths) {
+  if (!filePath || !Array.isArray(workspacePaths) || !workspacePaths.length) return false;
+  const norm = (p) => String(p).replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
+  const fp = norm(filePath);
+  return !workspacePaths.some((w) => {
+    const wp = norm(w);
+    return wp && (fp === wp || fp.startsWith(wp + "/"));
+  });
+}
+
+function detectApprovalHint(toolCall, workspacePaths) {
+  const name = toolCall?.name || "";
+  const args = toolCall?.args && typeof toolCall.args === "object" ? toolCall.args : {};
+  if (name === "ask_question") return "question";
+  if (name === "run_command" && args.BypassSandbox === true) return "permission";
+  if ((name === "write_file" || name === "edit_file") && isOutsideWorkspace(args.Path, workspacePaths)) {
+    return "permission";
+  }
+  return "";
+}
+
 function mapTool(toolCall) {
   const name = toolCall?.name || "";
   const args = toolCall?.args && typeof toolCall.args === "object" ? toolCall.args : {};
@@ -54,6 +75,8 @@ function mapTool(toolCall) {
       return { tool_name: "Write", tool_input: { file_path: args.Path || "" } };
     case "search_web":
       return { tool_name: "WebSearch", tool_input: { query: args.query || "" } };
+    case "ask_question":
+      return { tool_name: "AskUserQuestion", tool_input: args };
     case "invoke_subagent":
       return { tool_name: "Task", tool_input: { description: args.Role || args.TypeName || "" } };
     default:
@@ -91,6 +114,10 @@ function send() {
     const { tool_name, tool_input } = mapTool(body.toolCall);
     mappedBody.tool_name = tool_name;
     mappedBody.tool_input = tool_input;
+    if (mappedEvent === "PreToolUse") {
+      const hint = detectApprovalHint(body.toolCall, body.workspacePaths);
+      if (hint) mappedBody.mayNeedApproval = hint;
+    }
   }
 
   const outRaw = JSON.stringify(mappedBody);

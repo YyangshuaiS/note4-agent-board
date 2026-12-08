@@ -225,6 +225,43 @@ function pushRecent(s, action, target, done = false) {
   if (s.recent.length > 6) s.recent.length = 6;
 }
 
+function clearApprovalTimer(s) {
+  if (s && s.approvalTimer) {
+    clearTimeout(s.approvalTimer);
+    s.approvalTimer = null;
+  }
+}
+
+let lastAgyApprovalSoundAt = 0;
+function armApprovalWatchdog(s, kind) {
+  clearApprovalTimer(s);
+  if (!kind) return;
+  if (kind === "question") {
+    s.status = "waiting";
+    s.activity = "向你提问";
+    log("agy approval immediate:", s.project, "question");
+    if (cfg.soundEnabled !== false) {
+      playSound("question").catch((e) => log("agy question sound failed", String(e.message || e)));
+    }
+    pushNow(0).catch(() => {});
+    return;
+  }
+  s.approvalTimer = setTimeout(() => {
+    s.approvalTimer = null;
+    if (!sessions.has(s.sid) || s.status !== "running") return;
+    s.status = "waiting";
+    s.activity = "等待权限确认";
+    log("agy approval watchdog -> waiting:", s.project, "|", s.detail);
+    const now = Date.now();
+    if (cfg.soundEnabled !== false && now - lastAgyApprovalSoundAt > 20000) {
+      lastAgyApprovalSoundAt = now;
+      playSound("needsYou").catch((e) => log("agy approval sound failed", String(e.message || e)));
+    }
+    markDirty();
+    pushNow(0).catch(() => {});
+  }, 3500);
+}
+
 function applyEvent(rawEv, body, agentHint = "") {
   const ev = normEvent(rawEv);
   rollDay();
@@ -297,12 +334,15 @@ function applyEvent(rawEv, body, agentHint = "") {
       break;
     }
     case "PreToolUse":
+      clearApprovalTimer(s);
       s.status = "running";
       s.activity = VERB[body.tool_name] || ("调用 " + (body.tool_name || "工具"));
       s.detail = summarize(body.tool_name, body.tool_input);
       pushRecent(s, s.activity, s.detail);
+      if (body.mayNeedApproval) armApprovalWatchdog(s, body.mayNeedApproval);
       break;
     case "PostToolUse":
+      clearApprovalTimer(s);
       s.status = "running";
       s.tools++; today.tools++;
       if (s.detail && !s.detail.startsWith("已完成")) {
@@ -321,6 +361,7 @@ function applyEvent(rawEv, body, agentHint = "") {
       s.detail = (VERB[body.tool_name] || body.tool_name || "工具") + "　" + summarize(body.tool_name, body.tool_input);
       break;
     case "Stop":
+      clearApprovalTimer(s);
       s.status = "done";
       s.activity = "本轮已完成";
       s.detail = "工具调用 " + s.tools + " 次　用时 " + elapsed(s.startedAt);
@@ -328,6 +369,7 @@ function applyEvent(rawEv, body, agentHint = "") {
       playDoneSound("Stop", sid);
       break;
     case "SessionEnd":
+      clearApprovalTimer(s);
       sessions.delete(sid);
       // 会话结束同样提示一声，由 playDoneSound 内部去重；若有其他 Agent 在跑不抢屏
       playDoneSound("SessionEnd", sid);
