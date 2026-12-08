@@ -59,7 +59,7 @@
 - **Claude Code 模型热检测**：按 `mtime` 自动监听 `~/.claude/settings.json`，切换非 DeepSeek 模型时自动停止展示 DeepSeek 余额。
 
 ### 3. 美团外卖接单风格自然语音提示音
-- 内置重新制作的 16kHz 单声道 16-bit PCM 提示音（`sounds/done.wav`、`sounds/question.wav`）：多泛音钟琴前奏 + 微软 Edge 神经语音（`zh-CN-XiaoxiaoNeural`）+ 120Hz 高通去闷与软限幅，专为 NOTE4 小喇叭调校，彻底告别机械电子音。
+- 内置重新制作的 16kHz 单声道 16-bit PCM 提示音（`sounds/done.wav`、`sounds/question.wav`、`sounds/needs-you.wav`）：多泛音钟琴前奏 + 微软 Edge 神经语音（`zh-CN-XiaoxiaoNeural`）+ 120Hz 高通去闷与软限幅，专为 NOTE4 小喇叭调校，彻底告别机械电子音。
 - 支持自定义替换：将任意 16kHz WAV 放入 `sounds/` 目录即刻生效，无需重启；附带 `mp3-to-wav.mjs` 转换工具。
 
 ### 4. 配置化追问交互与权限队列
