@@ -982,8 +982,38 @@ async function ensureLinkRetry(maxMs = 25000) {
   return c;
 }
 
+let pagePushTimer = null;
+let pushAgainImmediate = false;
+
+function scheduleImmediatePush(debounceMs = 150) {
+  if (donePage) {
+    log("done page dismissed by key");
+    donePage = null;
+    clearTimeout(donePageTimer);
+    donePageTimer = null;
+  }
+  idleReleased = false;
+  clearTimeout(pagePushTimer);
+  pagePushTimer = setTimeout(() => {
+    pagePushTimer = null;
+    if (meta.pushing) {
+      pushAgainImmediate = true;
+      meta.lastHash = "";
+      meta.dirty = true;
+      return;
+    }
+    pushNow(0).catch((err) => log("key push failed", String(err.message || err)));
+  }, debounceMs);
+}
+
 async function pushNow(minGapMs = 2400) {
-  if (Date.now() - meta.lastPush < minGapMs) return;
+  if (minGapMs > 0 && Date.now() - meta.lastPush < minGapMs) return;
+  if (meta.pushing) {
+    pushAgainImmediate = true;
+    meta.lastHash = "";
+    meta.dirty = true;
+    return;
+  }
   meta.lastPush = 0;
   meta.lastHash = "";
   meta.dirty = true;
@@ -1119,18 +1149,18 @@ function handleKey(e) {
   lastActiveAt = Date.now();
   const shown = getShownSessions();
   const pm = resolvePageMeta(shown);
-  // 空闲时：上下键翻页（单 Agent 2 页，多 Agent 3 页，避免重复页）
+  // 空闲时：上下键翻页（150ms 合并防抖 + 推图途中自动排队补推 + 唤醒屏保，绝不吞键）
   if (e.key === "down" || e.key === "up") {
     currentPage = (pm.page + (e.key === "down" ? 1 : pm.totalPages - 1)) % pm.totalPages;
     log("page ->", currentPage, "(" + (currentPage + 1) + "/" + pm.totalPages + ")");
-    pushNow().catch((err) => log("page push failed", String(err.message || err)));
+    scheduleImmediatePush(150);
   } else if (e.key === "confirm") {
     if (pm.pageView === "detail" && shown.length > 1) {
       const idx = shown.findIndex((s) => s.sid === focusSid);
       const next = shown[(idx + 1) % shown.length];
       focusSid = next.sid;
       log("focus session ->", next.agentTag, next.project);
-      pushNow(0).catch(() => {});
+      scheduleImmediatePush(80);
       return;
     }
     if (pm.pageView === "stats") {
@@ -1140,13 +1170,13 @@ function handleKey(e) {
       log("stats view ->", statsViewOverride);
       refreshAgyQuota();
       Promise.all([refreshBalance(), refreshCost()]).finally(() => {
-        pushNow(0).catch(() => {});
+        scheduleImmediatePush(50);
       });
       return;
     }
     refreshAgyQuota();
     Promise.all([refreshBalance(), refreshCost()]).finally(() => {
-      pushNow(0).catch(() => {});
+      scheduleImmediatePush(50);
     });
   }
 }
@@ -1993,6 +2023,10 @@ async function tick() {
     log("push fail", meta.lastError);
   } finally {
     meta.pushing = false;
+    if (pushAgainImmediate) {
+      pushAgainImmediate = false;
+      setTimeout(() => { pushNow(0).catch(() => {}); }, 30);
+    }
   }
 }
 
