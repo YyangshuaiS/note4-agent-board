@@ -1,0 +1,24 @@
+{
+  "name": "note4-agent-board",
+  "version": "2.0.0",
+  "description": "面向 ZECTRIX NOTE4 400x300 16灰阶墨水屏的多 AI Agent 桌面状态板（支持 Claude Code / Antigravity 及通用 Hook 接入、动态套餐配额、自然语音提示音）。",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "patch-hooks": "node patch-hooks.mjs"
+  },
+  "keywords": [
+    "zectrix",
+    "note4",
+    "e-ink",
+    "claude-code",
+    "antigravity",
+    "ai-agent",
+    "dashboard"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@evan/opus": "^1.0.3",
+    "mpg123-decoder": "^1.0.3"
+  }
+}

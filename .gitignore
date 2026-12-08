@@ -1,0 +1,10 @@
+node_modules/
+cache/
+__pycache__/
+*.pyc
+*.log
+*.log.*
+config.json
+sounds/backup/
+.DS_Store
+Thumbs.db
