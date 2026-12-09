@@ -8,6 +8,7 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { LocalClient, discoverDevices } from "./localpush.mjs";
+import { SdkLocalClient, startConnectionRequestListener } from "./sdkpush.mjs";
 import { SOUNDS, loadSound } from "./sounds.mjs";
 import { Decoder } from "@evan/opus";
 import { readBalance, setManualBalance, calibrateTodaySpent } from "./balance.mjs";
@@ -232,34 +233,17 @@ function clearApprovalTimer(s) {
   }
 }
 
-let lastAgyApprovalSoundAt = 0;
 function armApprovalWatchdog(s, kind) {
   clearApprovalTimer(s);
-  if (!kind) return;
-  if (kind === "question") {
-    s.status = "waiting";
-    s.activity = "向你提问";
-    log("agy approval immediate:", s.project, "question");
-    if (cfg.soundEnabled !== false) {
-      playSound("question").catch((e) => log("agy question sound failed", String(e.message || e)));
-    }
-    pushNow(0).catch(() => {});
-    return;
+  // Antigravity 无原生 PermissionRequest 事件，仅对确定需要人工回复的 ask_question 触发提醒，避免长命令误报
+  if (kind !== "question") return;
+  s.status = "waiting";
+  s.activity = "向你提问";
+  log("agy approval immediate:", s.project, "question");
+  if (cfg.soundEnabled !== false) {
+    playSound("question").catch((e) => log("agy question sound failed", String(e.message || e)));
   }
-  s.approvalTimer = setTimeout(() => {
-    s.approvalTimer = null;
-    if (!sessions.has(s.sid) || s.status !== "running") return;
-    s.status = "waiting";
-    s.activity = "等待权限确认";
-    log("agy approval watchdog -> waiting:", s.project, "|", s.detail);
-    const now = Date.now();
-    if (cfg.soundEnabled !== false && now - lastAgyApprovalSoundAt > 20000) {
-      lastAgyApprovalSoundAt = now;
-      playSound("needsYou").catch((e) => log("agy approval sound failed", String(e.message || e)));
-    }
-    markDirty();
-    pushNow(0).catch(() => {});
-  }, 3500);
+  pushNow(0).catch(() => {});
 }
 
 function applyEvent(rawEv, body, agentHint = "") {
@@ -368,12 +352,19 @@ function applyEvent(rawEv, body, agentHint = "") {
       // 一轮工作结束：保留完成音，仅当无其他活跃 Agent 时才切天气屏保
       playDoneSound("Stop", sid);
       break;
-    case "SessionEnd":
+    case "SessionEnd": {
+      const prevStatus = s ? s.status : "";
       clearApprovalTimer(s);
       sessions.delete(sid);
-      // 会话结束同样提示一声，由 playDoneSound 内部去重；若有其他 Agent 在跑不抢屏
-      playDoneSound("SessionEnd", sid);
+      // 已通过 Stop 播报过完成（done）或从未干活（idle/未知）的会话不再重复响铃与重推完成页；
+      // 仅当会话在 running/waiting 态直接结束（未走 Stop）时才由 SessionEnd 兜底提醒一次
+      if (prevStatus === "running" || prevStatus === "waiting") {
+        playDoneSound("SessionEnd", sid);
+      } else {
+        log("session end silent (" + (prevStatus || "none") + "):", sid);
+      }
       break;
+    }
     default:
       break;
   }
@@ -925,6 +916,23 @@ function dropLink(reason) {
   if (link) { try { link.close(); } catch {} link = null; log("link dropped:", reason || ""); }
 }
 
+function makeLinkHandlers() {
+  return {
+    onKey: (e) => handleKey(e),
+    onRecordStart: () => log("record start"),
+    onRecordEnd: (e) => handleRecording(e),
+    onResult: (r) => log("device result", r.object === 2 ? "audio" : "image", "reason=" + r.reason),
+    onTimeout: () => dropLink("heartbeat timeout"),
+    onClose: (r) => dropLink("device closed " + r),
+    onRaw: (p) => {
+      // 只记录按键与未知类型，避免音频刷屏
+      if (p.kind === 14) log("raw KEY pkt len=" + p.body.length + " body=" + p.body.toString("hex") + " conn=" + String(p.connection));
+      else if (![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16].includes(p.kind) && !(p.kind & 0x80)) log("raw unknown kind=" + p.kind);
+    },
+    onMismatch: (got, want) => log("conn mismatch got=" + String(got) + " want=" + String(want)),
+  };
+}
+
 async function ensureLink() {
   if (link && !link.closed) return link;
   if (linkBusy) {
@@ -938,27 +946,17 @@ async function ensureLink() {
   linkBusy = true;
   try {
     const ip = await resolveIp();
-    const c = new LocalClient(ip, 32342, {
-      onKey: (e) => handleKey(e),
-      onRecordStart: () => log("record start"),
-      onRecordEnd: (e) => handleRecording(e),
-      onResult: (r) => log("device result", r.object === 2 ? "audio" : "image", "reason=" + r.reason),
-      onTimeout: () => dropLink("heartbeat timeout"),
-      onClose: (r) => dropLink("device closed " + r),
-      onRaw: (p) => {
-        // 只记录按键与未知类型，避免音频刷屏
-        if (p.kind === 14) log("raw KEY pkt len=" + p.body.length + " body=" + p.body.toString("hex") + " conn=" + String(p.connection));
-        else if (![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16].includes(p.kind) && !(p.kind & 0x80)) log("raw unknown kind=" + p.kind);
-      },
-      onMismatch: (got, want) => log("conn mismatch got=" + String(got) + " want=" + String(want)),
-    });
+    const useSdk = (cfg.localEngine || "node") === "sdk";
+    const c = useSdk
+      ? new SdkLocalClient(ip, 32342, makeLinkHandlers(), { bridgePath: cfg.sdkBridgePath })
+      : new LocalClient(ip, 32342, makeLinkHandlers());
     await c.connect("Claude Board");
     await c.palette();
     c.startHeartbeat();
     link = c;
     // 链路已恢复，立刻解除云端冷却：否则一次重启期的瞬时失败会让后面 5 分钟都走云端
     localCooldownUntil = 0;
-    log("link connected", ip);
+    log("link connected (" + (useSdk ? "sdk" : "node") + ")", ip);
     return c;
   } catch (e) {
     log("link connect failed:", String(e.message || e));
@@ -1858,6 +1856,21 @@ function writeWav(file, pcmBuffer) {
 }
 
 function handleRecording(e) {
+  // 官方 SDK 直接返回重排并解码好的 16kHz PCM16 Buffer
+  if (e && Buffer.isBuffer(e.pcmBuf)) {
+    log("record end (sdk) samples=" + (e.samples || 0) + " reason=" + e.reason);
+    if (!e.pcmBuf.length) return;
+    try {
+      const wavPath = path.join(DIR, "cache", "last-voice.wav");
+      writeWav(wavPath, e.pcmBuf);
+      const secs = ((e.samples || e.pcmBuf.length / 2) / 16000).toFixed(1);
+      log("voice saved", wavPath, secs + "s", Math.round(e.pcmBuf.length / 1024) + "KB");
+      meta.lastVoice = { path: wavPath, secs: Number(secs), at: Date.now() };
+    } catch (err) {
+      log("voice save failed", String(err.message || err));
+    }
+    return;
+  }
   const parts = [...e.frames.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v);
   log("record end frames=" + parts.length + " reason=" + e.reason + " tail=" + e.tail);
   if (!parts.length) return;
@@ -2095,7 +2108,7 @@ async function setSyncInterval(minutes) {
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, "http://127.0.0.1");
   try {
-    if (req.method === "GET" && u.pathname === "/health") return json(res, 200, { ok: true, uptime: process.uptime(), configured: !!(cfg.apiKey && cfg.deviceId) });
+    if (req.method === "GET" && u.pathname === "/health") return json(res, 200, { ok: true, uptime: process.uptime(), configured: !!(cfg.apiKey && cfg.deviceId), localEngine: cfg.localEngine || "node" });
 
     if (req.method === "POST" && u.pathname === "/hook") {
       const raw = await readBody(req);
@@ -2335,7 +2348,26 @@ server.on("error", (e) => {
   process.exit(1);
 });
 server.listen(cfg.port, "127.0.0.1", () => {
-  log("listening on", cfg.port, "configured=" + !!(cfg.apiKey && cfg.deviceId));
+  log("listening on", cfg.port, "configured=" + !!(cfg.apiKey && cfg.deviceId), "localEngine=" + (cfg.localEngine || "node"));
+  // 3.7.5+ 官方 SDK 支持 UDP 32343 设备主动连接管理端
+  if ((cfg.localEngine || "node") === "sdk" && cfg.listenDeviceRequests !== false) {
+    startConnectionRequestListener("Claude Board", (ev) => {
+      const addr = String(ev.address || "").split(":")[0] || cfg.deviceIp || "";
+      const c = new SdkLocalClient(addr, 32342, makeLinkHandlers(), { bridgePath: cfg.sdkBridgePath });
+      c.attachAccepted(ev.device);
+      link = c;
+      idleReleased = false;
+      lastActiveAt = Date.now();
+      localCooldownUntil = 0;
+      if (addr && !cfg.deviceIp) { cfg.deviceIp = addr; saveConfig(); }
+      log("link accepted from device (UDP 32343)", addr, ev.device?.id || "");
+      scheduleImmediatePush(50);
+    }, cfg.sdkBridgePath).then(() => {
+      log("SDK connection request listener active on UDP 32343");
+    }).catch((err) => {
+      log("SDK listener init skipped:", String(err.message || err));
+    });
+  }
   loadModelName();
   refreshAgyQuota();
   refreshBalance().catch(() => {});

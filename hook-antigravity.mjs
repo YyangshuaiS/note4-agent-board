@@ -40,24 +40,9 @@ function decodeBody(buf) {
   }
 }
 
-function isOutsideWorkspace(filePath, workspacePaths) {
-  if (!filePath || !Array.isArray(workspacePaths) || !workspacePaths.length) return false;
-  const norm = (p) => String(p).replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
-  const fp = norm(filePath);
-  return !workspacePaths.some((w) => {
-    const wp = norm(w);
-    return wp && (fp === wp || fp.startsWith(wp + "/"));
-  });
-}
-
-function detectApprovalHint(toolCall, workspacePaths) {
+function detectApprovalHint(toolCall) {
   const name = toolCall?.name || "";
-  const args = toolCall?.args && typeof toolCall.args === "object" ? toolCall.args : {};
   if (name === "ask_question") return "question";
-  if (name === "run_command" && args.BypassSandbox === true) return "permission";
-  if ((name === "write_file" || name === "edit_file") && isOutsideWorkspace(args.Path, workspacePaths)) {
-    return "permission";
-  }
   return "";
 }
 

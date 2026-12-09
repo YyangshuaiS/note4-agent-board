@@ -8,6 +8,7 @@
   "python": "python",
   "idleResetMin": 30,
   "transport": "auto",
+  "localEngine": "node",
   "deviceIp": "",
   "localFormat": "gray16",
   "localMinPushSec": 20,

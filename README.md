@@ -67,7 +67,10 @@
 - **权限请求串行队列**：支持多会话并发权限确认排队，顶栏明确标注 `[Agent] 项目名`，支持允许 / 总是允许 / 拒绝。
 
 ### 5. 高可靠传输与空闲交还
-- **纯 Node.js 局域网直连（`localpush.mjs`）**：实现 ZECTRIX LAN v1 UDP 协议，支持 16 灰阶（`gray16`）直推、Opus 音频流播放、实体按键监听与电量查询；支持局域网不可达时自动降级极趣云推送。
+- **双引擎局域网直连（`localpush.mjs` / 官方 Rust SDK `sdkpush.mjs`）**：
+  - 默认内置纯 Node.js ZECTRIX LAN v1 UDP 客户端，零 Rust 依赖开箱即用；
+  - 可选切换至 **官方 Rust SDK `v0.2.0`**（`sdk-bridge/` + `sdkpush.mjs`），完整支持 3.7.5 固件的设备色板误差扩散抖色、原生 Opus 语音编解码与 **UDP 32343 设备主动连入监听**；
+  - 支持局域网不可达时自动降级极趣云推送。
 - **工业级稳定性**：修复 UDP 断链竞态导致的悬空 Promise、推图期间防半路断链、空闲释放防重连死循环及全局未捕获异常兜底。
 - **空闲自动交还设备**：无活跃 Agent 超过阈值后主动释放远程管理权，让设备回到本地墨卡页，新事件到来时自动秒级接管。
 
@@ -109,9 +112,19 @@ copy config.example.json config.json
 
 编辑 `config.json`，按需填写：
 - `deviceIp`：NOTE4 局域网 IP（留空则自动广播发现）
+- `localEngine`：局域网推送引擎，`node`（默认，零 Rust 依赖）或 `sdk`（官方 Rust SDK v0.2.0，需先编译 `sdk-bridge/`）
 - `apiKey` / `deviceId`：极趣云凭证（可选，仅云端兜底/云端天气需要）
 - `python`：安装了 `Pillow` 的 Python 可执行路径（默认 `python`）
 - `balance.apiKey`：DeepSeek API Key（可选，用于实时查余额与每日差值记账）
+
+#### 可选：启用官方 Rust SDK（适配 3.7.5+ 固件与 UDP 32343 主动连入）
+
+```bash
+cd sdk-bridge
+cargo build --release
+```
+
+Windows 下若使用 CMake 4.x 编译 `audiopus_sys`，请先设置环境变量 `CMAKE_POLICY_VERSION_MINIMUM=3.5`。编译完成后将 `config.json` 中的 `"localEngine"` 改为 `"sdk"` 并重启服务即可。
 
 ### 3. 启动后台常驻服务
 
@@ -183,7 +196,9 @@ node patch-hooks.mjs
 ```text
 note4-agent-board/
 ├── server.mjs            # 主服务：HTTP 接口、多 Agent 状态机、空闲管理、推屏调度
-├── localpush.mjs         # ZECTRIX LAN v1 UDP 客户端（推图 / Opus 音频 / 按键 / 电量）
+├── localpush.mjs         # ZECTRIX LAN v1 纯 Node.js UDP 客户端（默认零依赖）
+├── sdkpush.mjs           # 官方 Rust SDK 0.2.0 桥接适配器（支持 3.7.5 UDP 32343 主动连入）
+├── sdk-bridge/           # Rust NDJSON 桥接源码（封装 zectrix-local-push-sdk）
 ├── render.py             # 400x300 16 灰阶自适应渲染引擎
 ├── pack.py               # PNG 转 NOTE4 灰阶压缩打包
 ├── hook.mjs              # Claude Code Hook 转发器
