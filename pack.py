@@ -46,7 +46,7 @@ def pack_bits(idx, bpp):
     if bpp == 1:
         return np.packbits(idx.astype(np.uint8), axis=1).tobytes()
     if bpp == 2:
-        return ((idx[:, 0::2] << 6) | (idx[:, 1::2] << 4)).astype(np.uint8).tobytes()
+        return (((idx[:, 0::4] & 0x03) << 6) | ((idx[:, 1::4] & 0x03) << 4) | ((idx[:, 2::4] & 0x03) << 2) | (idx[:, 3::4] & 0x03)).astype(np.uint8).tobytes()
     return ((idx[:, 0::2] << 4) | idx[:, 1::2]).astype(np.uint8).tobytes()
 
 

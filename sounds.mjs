@@ -68,6 +68,7 @@ function parseWav(buf) {
     const size = buf.readUInt32LE(off + 4);
     const body = buf.subarray(off + 8, Math.min(off + 8 + size, buf.length));
     if (id === "fmt ") {
+      if (body.length < 16) throw new Error("WAV fmt 块过短");
       fmt = { format: body.readUInt16LE(0), channels: body.readUInt16LE(2), rate: body.readUInt32LE(4), bits: body.readUInt16LE(14) };
     } else if (id === "data") {
       data = body;

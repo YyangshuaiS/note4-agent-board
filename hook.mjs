@@ -20,6 +20,8 @@ function log(msg) {
 const ev = process.argv[2] || "";
 const chunks = [];
 let done = false;
+let sent = false;
+let fallbackTimer = null;
 
 function finish(code = 0, note = "") {
   if (done) return;
@@ -138,6 +140,9 @@ function decodeBody(buf) {
 }
 
 function send() {
+  if (sent) return;
+  sent = true;
+  if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
   const raw = decodeBody(Buffer.concat(chunks));
   let body = {};
   try { body = JSON.parse(raw || "{}"); } catch {}
@@ -163,4 +168,7 @@ process.stdin.on("end", send);
 process.stdin.on("error", (e) => { log("stdin error " + e.message); send(); });
 process.stdin.resume();
 // PermissionRequest / PreToolUse 必须等 stdin 完整（Claude Code 会关闭），其余事件 400ms 兜底即可
-if (ev !== "PermissionRequest" && ev !== "PreToolUse") setTimeout(send, 400).unref();
+if (ev !== "PermissionRequest" && ev !== "PreToolUse") {
+  fallbackTimer = setTimeout(send, 400);
+  fallbackTimer.unref();
+}

@@ -13,7 +13,11 @@ const CLOUD = "https://cloud.zectrix.com";
 const CACHE = path.join(DIR, "cache");
 const OUT = path.join(CACHE, "weather-cloud.png");
 
-const cfg = JSON.parse(fs.readFileSync(path.join(DIR, "config.json"), "utf8"));
+let cfg = {};
+try {
+  cfg = JSON.parse(fs.readFileSync(path.join(DIR, "config.json"), "utf8"));
+} catch {}
+const py = cfg.python || "python";
 const argv = process.argv.slice(2);
 const arg = (k, d) => {
   const i = argv.indexOf("--" + k);
@@ -25,6 +29,7 @@ const dry = argv.includes("--dry");
 const imagePath = arg("image", "");
 
 function renderWeather() {
+  fs.mkdirSync(CACHE, { recursive: true });
   return new Promise((resolve, reject) => {
     const args = [
       path.join(DIR, "weather-1bit.py"),
@@ -34,15 +39,33 @@ function renderWeather() {
     ];
     if (cfg.weatherCity) args.push("--city", cfg.weatherCity);
     if (cfg.weatherQuery) args.push("--query", cfg.weatherQuery);
-    const p = spawn(cfg.python, args, { windowsHide: true });
+    let p;
+    try {
+      p = spawn(py, args, { windowsHide: true });
+    } catch (e) {
+      return reject(new Error("spawn render failed: " + (e.message || e)));
+    }
+    let settled = false;
     let out = "", err = "";
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { p.kill(); } catch {}
+      reject(new Error("render timeout (60s)"));
+    }, 60000);
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(val);
+    };
     p.stdout.on("data", (b) => (out += b.toString()));
     p.stderr.on("data", (b) => (err += b.toString()));
-    p.on("error", reject);
+    p.on("error", (e) => done(reject, e));
     p.on("close", (code) => {
-      if (code !== 0) return reject(new Error("render exit " + code + " " + (err || out).slice(0, 300)));
-      try { resolve(JSON.parse(out.trim().split("\n").pop())); }
-      catch { resolve({ ok: true }); }
+      if (code !== 0) return done(reject, new Error("render exit " + code + " " + (err || out).slice(0, 300)));
+      try { done(resolve, JSON.parse(out.trim().split("\n").pop())); }
+      catch { done(resolve, { ok: true }); }
     });
   });
 }
@@ -55,15 +78,25 @@ const deviceUrl = (suffix) => CLOUD + "/open/v1/devices/" + encodeURIComponent(c
  * 所以每次更新都先删再推，保证设备下次同步一定拿到新图。
  */
 async function deletePage(page) {
-  const res = await fetch(deviceUrl("/display/pages/" + page), {
-    method: "DELETE",
-    headers: { "X-API-Key": cfg.apiKey },
-  });
-  const text = await res.text();
-  if (!res.ok) throw new Error("删除页面 HTTP " + res.status + " " + text.slice(0, 200));
-  const js = JSON.parse(text);
-  if (js.code !== 0) throw new Error("删除页面 code=" + js.code + " " + (js.msg || ""));
-  return js;
+  const ctl = new AbortController();
+  const to = setTimeout(() => ctl.abort(), 20000);
+  try {
+    const res = await fetch(deviceUrl("/display/pages/" + page), {
+      method: "DELETE",
+      headers: { "X-API-Key": cfg.apiKey },
+      signal: ctl.signal,
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error("删除页面 HTTP " + res.status + " " + text.slice(0, 200));
+    let js;
+    try {
+      js = JSON.parse(text);
+    } catch {
+      throw new Error("删除页面非 JSON 响应 HTTP " + res.status + " " + text.slice(0, 200));
+    }
+    if (js.code !== 0) throw new Error("删除页面 code=" + js.code + " " + (js.msg || ""));
+    return js;
+  } finally { clearTimeout(to); }
 }
 
 async function pushCloud(buf, page) {
@@ -80,7 +113,12 @@ async function pushCloud(buf, page) {
     const res = await fetch(deviceUrl("/display/image"), { method: "POST", headers: { "X-API-Key": cfg.apiKey }, body: fd, signal: ctl.signal });
     const text = await res.text();
     if (!res.ok) throw new Error("HTTP " + res.status + " " + text.slice(0, 200));
-    const js = JSON.parse(text);
+    let js;
+    try {
+      js = JSON.parse(text);
+    } catch {
+      throw new Error("推送非 JSON 响应 HTTP " + res.status + " " + text.slice(0, 200));
+    }
     if (js.code !== 0) throw new Error("code=" + js.code + " " + (js.msg || text.slice(0, 120)));
     return js;
   } finally { clearTimeout(to); }

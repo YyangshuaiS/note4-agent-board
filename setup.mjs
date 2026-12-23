@@ -1,5 +1,14 @@
 // 配置 NOTE4 看板：绑定 API Key、发现设备、设置同步周期、推送测试图
-const BASE = "http://127.0.0.1:8790";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const DIR = path.dirname(fileURLToPath(import.meta.url));
+let port = 8790;
+try {
+  port = JSON.parse(fs.readFileSync(path.join(DIR, "config.json"), "utf8")).port || 8790;
+} catch {}
+const BASE = `http://127.0.0.1:${port}`;
 
 async function call(method, p, body) {
   const res = await fetch(BASE + p, {
