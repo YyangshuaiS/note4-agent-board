@@ -20,6 +20,8 @@ function log(msg) {
 const evArg = process.argv[2] || "";
 const chunks = [];
 let done = false;
+let sent = false;
+let fallbackTimer = null;
 
 function finish(code = 0, note = "") {
   if (done) return;
@@ -80,6 +82,9 @@ const EVENT_MAP = {
 };
 
 function send() {
+  if (sent) return;
+  sent = true;
+  if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
   const raw = decodeBody(Buffer.concat(chunks));
   let body = {};
   try { body = JSON.parse(raw || "{}"); } catch {}
@@ -129,4 +134,5 @@ process.stdin.on("data", (c) => chunks.push(c));
 process.stdin.on("end", send);
 process.stdin.on("error", (e) => { log("stdin error " + e.message); send(); });
 process.stdin.resume();
-setTimeout(send, 400).unref();
+fallbackTimer = setTimeout(send, 400);
+fallbackTimer.unref();

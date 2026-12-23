@@ -11,7 +11,7 @@ import { LocalClient, discoverDevices } from "./localpush.mjs";
 import { SdkLocalClient, startConnectionRequestListener } from "./sdkpush.mjs";
 import { SOUNDS, loadSound } from "./sounds.mjs";
 import { Decoder } from "@evan/opus";
-import { readBalance, setManualBalance, calibrateTodaySpent } from "./balance.mjs";
+import { readBalance, setManualBalance, calibrateTodaySpent, invalidateBalanceCache } from "./balance.mjs";
 import { readCost } from "./cost.mjs";
 import { readAgyQuota } from "./agy-quota.mjs";
 
@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DIR, "config.json");
 const CACHE_DIR = path.join(DIR, "cache");
 const LOG_PATH = path.join(DIR, "board.log");
 const OUT_PNG = path.join(CACHE_DIR, "board.png");
-const IN_JSON = path.join(CACHE_DIR, "render-input.json");
+const PID_PATH = path.join(CACHE_DIR, "server.pid");
 const CLOUD = "https://cloud.zectrix.com";
 const TZ = "Asia/Shanghai";
 
@@ -275,6 +275,7 @@ function applyEvent(rawEv, body, agentHint = "") {
     today.sessions++;
     if (sessions.size > 12) {
       const oldest = [...sessions.values()].sort((a, b) => a.lastSeen - b.lastSeen)[0];
+      clearApprovalTimer(oldest);
       sessions.delete(oldest.sid);
     }
   }
@@ -392,7 +393,12 @@ function serializeSession(s, now) {
 
 function getShownSessions(now = Date.now()) {
   const ttl = cfg.idleResetMin * 60 * 1000;
-  for (const [sid, s] of sessions) if (now - s.lastSeen > ttl) sessions.delete(sid);
+  for (const [sid, s] of sessions) {
+    if (now - s.lastSeen > ttl) {
+      clearApprovalTimer(s);
+      sessions.delete(sid);
+    }
+  }
   const list = [...sessions.values()];
   // 排序规则：等待 > 运行 > 完成/出错 > 空闲，同级取最近活跃
   const sortedSessions = list.slice().sort((a, b) => (RANK[b.status] - RANK[a.status]) || (b.lastSeen - a.lastSeen));
@@ -532,33 +538,84 @@ function fingerprint(state) {
   return crypto.createHash("md5").update(key).digest("hex");
 }
 
-function renderPng(state) {
+let renderSeq = 0;
+
+function renderPng(state, { writeBoard = true } = {}) {
+  const seq = ++renderSeq;
+  const inJson = path.join(CACHE_DIR, `render-in-${process.pid}-${seq}.json`);
+  const tmpPng = path.join(CACHE_DIR, `render-out-${process.pid}-${seq}.png`);
+  const errPath = path.join(CACHE_DIR, `render-err-${process.pid}-${seq}.log`);
+  const cleanup = () => {
+    try { fs.unlinkSync(inJson); } catch {}
+    try { fs.unlinkSync(tmpPng); } catch {}
+    try { fs.unlinkSync(errPath); } catch {}
+  };
   return new Promise((resolve, reject) => {
-    fs.writeFileSync(IN_JSON, JSON.stringify(state), "utf8");
+    try {
+      fs.writeFileSync(inJson, JSON.stringify(state), "utf8");
+    } catch (e) {
+      cleanup();
+      return reject(e);
+    }
     // stderr 重定向到文件而不是 pipe：受限环境下带 pipe 的 spawn 会 EPERM，
     // 而 EPERM 是同步抛出的未捕获异常，会直接杀掉整个服务。
-    const errPath = path.join(CACHE_DIR, "render-err.log");
     let fd = null;
     try { fd = fs.openSync(errPath, "w"); } catch {}
     let p;
     try {
-      p = spawn(cfg.python, [path.join(DIR, "render.py"), IN_JSON, OUT_PNG], {
+      p = spawn(cfg.python, [path.join(DIR, "render.py"), inJson, tmpPng], {
         windowsHide: true,
         stdio: ["ignore", "ignore", fd === null ? "ignore" : fd],
       });
     } catch (e) {
       if (fd !== null) try { fs.closeSync(fd); } catch {}
+      cleanup();
       return reject(e);
     }
-    p.on("error", (e) => { if (fd !== null) try { fs.closeSync(fd); } catch {} reject(e); });
+    p.on("error", (e) => {
+      if (fd !== null) try { fs.closeSync(fd); } catch {}
+      cleanup();
+      reject(e);
+    });
     p.on("close", (code) => {
       if (fd !== null) try { fs.closeSync(fd); } catch {}
-      if (code === 0) return resolve();
-      let err = "";
-      try { err = fs.readFileSync(errPath, "utf8").slice(0, 300); } catch {}
-      reject(new Error("render exit " + code + " " + err));
+      if (code !== 0) {
+        let err = "";
+        try { err = fs.readFileSync(errPath, "utf8").slice(0, 300); } catch {}
+        cleanup();
+        return reject(new Error("render exit " + code + " " + err));
+      }
+      try {
+        const pngBuf = fs.readFileSync(tmpPng);
+        if (writeBoard) fs.writeFileSync(OUT_PNG, pngBuf);
+        cleanup();
+        resolve(pngBuf);
+      } catch (e) {
+        cleanup();
+        reject(e);
+      }
     });
   });
+}
+
+async function fetchCloudJson(url, options = {}, timeoutMs = 20000) {
+  const ctl = new AbortController();
+  const to = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...options, signal: ctl.signal });
+    const text = await res.text();
+    if (!res.ok) throw new Error("HTTP " + res.status + " " + text.slice(0, 200));
+    let js;
+    try {
+      js = JSON.parse(text);
+    } catch {
+      throw new Error("云端返回非 JSON: " + text.slice(0, 160));
+    }
+    if (js.code !== 0) throw new Error("code=" + js.code + " " + (js.msg || text.slice(0, 120)));
+    return js;
+  } finally {
+    clearTimeout(to);
+  }
 }
 
 async function pushCloud(buf) {
@@ -569,16 +626,7 @@ async function pushCloud(buf) {
   fd.append("pageId", String(cfg.pageId || "1"));
   fd.append("dither", "false");
   const url = CLOUD + "/open/v1/devices/" + encodeURIComponent(cfg.deviceId) + "/display/image";
-  const ctl = new AbortController();
-  const to = setTimeout(() => ctl.abort(), 20000);
-  try {
-    const res = await fetch(url, { method: "POST", headers: { "X-API-Key": cfg.apiKey }, body: fd, signal: ctl.signal });
-    const text = await res.text();
-    if (!res.ok) throw new Error("HTTP " + res.status + " " + text.slice(0, 200));
-    const js = JSON.parse(text);
-    if (js.code !== 0) throw new Error("code=" + js.code + " " + (js.msg || text.slice(0, 120)));
-    return js;
-  } finally { clearTimeout(to); }
+  return await fetchCloudJson(url, { method: "POST", headers: { "X-API-Key": cfg.apiKey }, body: fd }, 20000);
 }
 
 // ---------------- 常驻设备连接（接收按键/录音） ----------------
@@ -620,9 +668,27 @@ const DONE_SOUND_GAP_MS = 30000;
 let donePage = null;      // { at, timer, error }
 let donePageTimer = null;
 let donePageDelayTimer = null;
+let donePageSeq = 0;
+let choiceResultRevertTimer = null;
 const WEATHER_PNG = path.join(CACHE_DIR, "weather.png");
 // 云端墨卡用的 1bit 版天气图（纯黑白，二值化后依然清晰）
 const WEATHER_1BIT_PNG = path.join(CACHE_DIR, "weather-1bit.png");
+
+function cancelDonePage(reason = "") {
+  donePageSeq++;
+  if (donePageDelayTimer) {
+    clearTimeout(donePageDelayTimer);
+    donePageDelayTimer = null;
+  }
+  if (donePageTimer) {
+    clearTimeout(donePageTimer);
+    donePageTimer = null;
+  }
+  if (donePage) {
+    log("done page dismissed" + (reason ? " by " + reason : ""));
+    donePage = null;
+  }
+}
 
 /**
  * 播放「一轮完成」提示音。
@@ -650,6 +716,7 @@ function playDoneSound(from, sid = "") {
   const delay = Math.max(0, Number(cfg.donePageDelaySec ?? 5)) * 1000;
   clearTimeout(donePageDelayTimer);
   donePageDelayTimer = setTimeout(() => {
+    donePageDelayTimer = null;
     if (choice || survey || askNotice) {
       log("done page skipped (" + from + "): 面板正忙");
       return;
@@ -703,12 +770,7 @@ function renderWeather1bit() {
  */
 async function deleteCloudPage(page) {
   const url = CLOUD + "/open/v1/devices/" + encodeURIComponent(cfg.deviceId) + "/display/pages/" + page;
-  const res = await fetch(url, { method: "DELETE", headers: { "X-API-Key": cfg.apiKey } });
-  const text = await res.text();
-  if (!res.ok) throw new Error("HTTP " + res.status + " " + text.slice(0, 160));
-  const js = JSON.parse(text);
-  if (js.code !== 0) throw new Error("code=" + js.code + " " + (js.msg || ""));
-  return js;
+  return await fetchCloudJson(url, { method: "DELETE", headers: { "X-API-Key": cfg.apiKey } }, 20000);
 }
 
 /**
@@ -720,16 +782,7 @@ async function pushCloudImage(buf, page) {
   fd.append("pageId", String(page));
   fd.append("dither", "false");
   const url = CLOUD + "/open/v1/devices/" + encodeURIComponent(cfg.deviceId) + "/display/image";
-  const ctl = new AbortController();
-  const to = setTimeout(() => ctl.abort(), 30000);
-  try {
-    const res = await fetch(url, { method: "POST", headers: { "X-API-Key": cfg.apiKey }, body: fd, signal: ctl.signal });
-    const text = await res.text();
-    if (!res.ok) throw new Error("HTTP " + res.status + " " + text.slice(0, 160));
-    const js = JSON.parse(text);
-    if (js.code !== 0) throw new Error("code=" + js.code + " " + (js.msg || text.slice(0, 120)));
-    return js;
-  } finally { clearTimeout(to); }
+  return await fetchCloudJson(url, { method: "POST", headers: { "X-API-Key": cfg.apiKey }, body: fd }, 30000);
 }
 
 /**
@@ -798,20 +851,31 @@ async function showDonePage(from) {
     log("done page skipped (" + from + "): 仍有活跃 Agent");
     return;
   }
+  const seq = ++donePageSeq;
+  clearTimeout(choiceResultRevertTimer);
+  choiceResultRevertTimer = null;
   try {
     const r = await renderWeather();
     if (!r.ok) {
       log("done page render failed (" + from + "):", r.error || "");
       return;
     }
-    if (choice || survey || askNotice) return; // 渲染期间可能来了新请求
+    if (seq !== donePageSeq || choice || survey || askNotice || (from !== "manual" && hasOtherActiveSession(""))) {
+      if (seq === donePageSeq) donePage = null;
+      return;
+    }
     donePage = { at: Date.now(), source: r.source || "", error: r.error || "" };
     log("done page shown (" + from + "), source=" + (r.source || "?"));
 
     const cl = await ensureLinkRetry(15000);
-    if (!cl) { log("done page push skipped: no link"); donePage = null; return; }
+    if (seq !== donePageSeq || choice || survey || askNotice || (from !== "manual" && hasOtherActiveSession(""))) {
+      if (seq === donePageSeq) donePage = null;
+      return;
+    }
+    if (!cl) { log("done page push skipped: no link"); if (seq === donePageSeq) donePage = null; return; }
     if (!cl.paletteCache) cl.paletteCache = await cl.palette();
     await cl.pushImage(fs.readFileSync(WEATHER_PNG), cfg.localFormat || "gray16", cl.paletteCache);
+    if (seq !== donePageSeq) return;
     meta.lastPush = Date.now();
     meta.lastHash = "";
     log("done page pushed");
@@ -819,10 +883,12 @@ async function showDonePage(from) {
     // 屏保模式：天气页常驻，直到有新事件（新指令 / 提问 / 权限请求）才退出。
     // donePageSec > 0 时仍按定时退出，设为 0 表示常驻。
     clearTimeout(donePageTimer);
+    donePageTimer = null;
     const sec = Number(cfg.donePageSec ?? 0);
     if (sec > 0) {
       donePageTimer = setTimeout(() => {
-        if (!donePage) return;
+        donePageTimer = null;
+        if (seq !== donePageSeq || !donePage) return;
         if (choice || survey || askNotice) { donePage = null; return; }
         donePage = null;
         log("done page dismissed, back to status");
@@ -834,7 +900,7 @@ async function showDonePage(from) {
     }
   } catch (e) {
     log("done page failed (" + from + "):", String(e.message || e));
-    donePage = null;
+    if (seq === donePageSeq) donePage = null;
   }
 }
 let timer = null; // { endAt, label, totalMin, warned, lastMin }
@@ -949,7 +1015,7 @@ async function ensureLink() {
     const useSdk = (cfg.localEngine || "node") === "sdk";
     const c = useSdk
       ? new SdkLocalClient(ip, 32342, makeLinkHandlers(), { bridgePath: cfg.sdkBridgePath })
-      : new LocalClient(ip, 32342, makeLinkHandlers());
+      : new LocalClient(ip, 32342, makeLinkHandlers(), { python: cfg.python });
     await c.connect("Claude Board");
     await c.palette();
     c.startHeartbeat();
@@ -984,12 +1050,7 @@ let pagePushTimer = null;
 let pushAgainImmediate = false;
 
 function scheduleImmediatePush(debounceMs = 150) {
-  if (donePage) {
-    log("done page dismissed by key");
-    donePage = null;
-    clearTimeout(donePageTimer);
-    donePageTimer = null;
-  }
+  cancelDonePage("key");
   idleReleased = false;
   clearTimeout(pagePushTimer);
   pagePushTimer = setTimeout(() => {
@@ -1232,11 +1293,11 @@ async function pushChoiceScreen() {
       const c = choice;
       if (!c) break;
       const st = buildChoiceState(c);
-      await renderPng(st);
+      const pngBuf = await renderPng(st);
       const cl = await ensureLinkRetry();
       if (!cl) break;
       if (!cl.paletteCache) cl.paletteCache = await cl.palette();
-      await cl.pushImage(fs.readFileSync(OUT_PNG), cfg.localFormat || "gray16", cl.paletteCache);
+      await cl.pushImage(pngBuf, cfg.localFormat || "gray16", cl.paletteCache);
       log("choice screen pushed cursor=" + c.cursor);
     } while (choicePushAgain && choice);
   } catch (e) {
@@ -1252,6 +1313,8 @@ async function pushChoiceScreen() {
  * @returns {Promise<any|null>}
  */
 async function runChoice({ kind, title, items, cursor = 0, waitSec, sound, multi = false, sessionId = "" }) {
+  clearTimeout(choiceResultRevertTimer);
+  choiceResultRevertTimer = null;
   const c = {
     kind,
     title,
@@ -1348,11 +1411,11 @@ async function pushSurveyScreen() {
       const s = survey;
       if (!s) break;
       const st = buildSurveyState(s);
-      await renderPng(st);
+      const pngBuf = await renderPng(st);
       const cl = await ensureLinkRetry();
       if (!cl) break;
       if (!cl.paletteCache) cl.paletteCache = await cl.palette();
-      await cl.pushImage(fs.readFileSync(OUT_PNG), cfg.localFormat || "gray16", cl.paletteCache);
+      await cl.pushImage(pngBuf, cfg.localFormat || "gray16", cl.paletteCache);
       log("survey screen pushed Q" + (s.idx + 1) + "/" + s.qs.length + " cursor=" + s.cursor);
     } while (surveyPushAgain && survey);
   } catch (e) {
@@ -1369,6 +1432,8 @@ async function pushSurveyScreen() {
  * @returns {Promise<Array|null|object>} 每题答案数组 / null=超时 / {cancelled:true}
  */
 async function runSurvey(questions, waitSec, sessionId = "") {
+  clearTimeout(choiceResultRevertTimer);
+  choiceResultRevertTimer = null;
   const s = {
     qs: questions.map((q) => ({
       text: q.text,
@@ -1418,7 +1483,7 @@ async function runSurvey(questions, waitSec, sessionId = "") {
 /** 会话侧已处理时撤掉问卷 */
 function cancelSurvey(reason, sid = "") {
   if (!survey) return false;
-  if (sid && survey.sessionId && survey.sessionId !== sid) return false;
+  if (survey.sessionId && survey.sessionId !== sid) return false;
   const s = survey;
   survey = null;
   clearTimeout(s.timer);
@@ -1472,10 +1537,11 @@ async function pumpPanel() {
 
 /** 撤掉某个会话在排队中的请求（会话侧已经自己处理了） */
 function dropQueuedForSession(sid) {
+  if (!sid) return false;
   let any = false;
   for (let i = panelQueue.length - 1; i >= 0; i--) {
     const it = panelQueue[i];
-    if (sid && it.sessionId && it.sessionId !== sid) continue;
+    if (!it.sessionId || it.sessionId !== sid) continue;
     panelQueue.splice(i, 1);
     it.resolve({ ok: false, cancelled: true, reason: "UserPromptSubmit" });
     any = true;
@@ -1493,7 +1559,7 @@ function dropQueuedForSession(sid) {
 function cancelChoice(reason, sid = "") {
   if (!choice) return false;
   // 只有发起该提问的会话自己发言才撤；别的会话不受影响
-  if (sid && choice.sessionId && choice.sessionId !== sid) return false;
+  if (choice.sessionId && choice.sessionId !== sid) return false;
   const c = choice;
   choice = null;
   clearTimeout(c.timer);
@@ -1523,6 +1589,8 @@ function cancelChoice(reason, sid = "") {
  * @param {Array<{text,header,opts}>} questions 问题列表（仅用于展示）
  */
 function showAskNotice(sessionId, questions) {
+  clearTimeout(choiceResultRevertTimer);
+  choiceResultRevertTimer = null;
   const s = sessions.get(sessionId);
   askNotice = {
     sessionId: sessionId || "",
@@ -1573,8 +1641,8 @@ function afterAnswer(title, label, sound = "ok") {
  * 不推的话屏幕会停在选项列表上，用户看不出按键是否生效。
  */
 async function showChoiceResult(title, label) {
-  // 等上一条推图结束，避免回执页被上一张光标页覆盖
-  for (let i = 0; i < 60 && choicePushing; i++) await sleep(100);
+  // 等上一条推图结束，避免回执页被上一张光标页或普通推送覆盖
+  for (let i = 0; i < 60 && (choicePushing || surveyPushing || meta.pushing); i++) await sleep(100);
   try {
     const st = compose();
     st.page = 0;
@@ -1582,11 +1650,11 @@ async function showChoiceResult(title, label) {
     st.activity = title;
     st.detail = label;
     st.result = { title, label };
-    await renderPng(st);
+    const pngBuf = await renderPng(st);
     const cl = await ensureLinkRetry();
     if (cl) {
       if (!cl.paletteCache) cl.paletteCache = await cl.palette();
-      await cl.pushImage(fs.readFileSync(OUT_PNG), cfg.localFormat || "gray16", cl.paletteCache);
+      await cl.pushImage(pngBuf, cfg.localFormat || "gray16", cl.paletteCache);
     }
     // 占住推送窗口，让回执页停留一会儿（否则普通状态刷新会立刻覆盖）
     meta.lastPush = Date.now();
@@ -1595,15 +1663,19 @@ async function showChoiceResult(title, label) {
     // 回执页停留几秒后自动回到状态页。
     // 这里直接走本地链路，不走 pushImage 的 auto/cloud 降级：
     // 云端推送即使返回成功也可能没真正刷到设备上（实测过），不能依赖它。
-    setTimeout(async () => {
-      if (choice || survey) return; // 用户已经开始下一轮提问，别覆盖
+    clearTimeout(choiceResultRevertTimer);
+    choiceResultRevertTimer = setTimeout(async () => {
+      choiceResultRevertTimer = null;
+      if (choice || survey || askNotice || donePage || idleReleased || permissionActive) return;
       try {
         const st2 = compose();
-        await renderPng(st2);
+        const pngBuf2 = await renderPng(st2);
+        if (choice || survey || askNotice || donePage || idleReleased || permissionActive) return;
         const c2 = await ensureLinkRetry();
+        if (choice || survey || askNotice || donePage || idleReleased || permissionActive) return;
         if (!c2) { log("result revert: link unavailable"); return; }
         if (!c2.paletteCache) c2.paletteCache = await c2.palette();
-        await c2.pushImage(fs.readFileSync(OUT_PNG), cfg.localFormat || "gray16", c2.paletteCache);
+        await c2.pushImage(pngBuf2, cfg.localFormat || "gray16", c2.paletteCache);
         meta.lastPush = Date.now();
         meta.lastHash = "";
         log("result reverted to status page");
@@ -1692,6 +1764,7 @@ async function handlePermission(body) {
   }
   if (!result) {
     log("permission timeout", tool);
+    if (!panelQueue.length) restoreStatusSoon();
     return { ok: false, timeout: true };
   }
   // 「总是允许」：把这次请求转成一条持久化的 allow 规则，由 Claude Code 写进 settings，
@@ -1730,7 +1803,7 @@ async function handleAskQuestion(body) {
           opts: ((q && q.options) || []).slice(0, 4).map((o) => String((o && o.label) || o).slice(0, 40)),
         }))
         .filter((q) => q.text);
-      showAskNotice(body.sessionId || body.session_id || "", noticeQs);
+      if (noticeQs.length) showAskNotice(body.sessionId || body.session_id || "", noticeQs);
     }
     return { ok: false, disabled: true };
   }
@@ -1817,11 +1890,15 @@ async function handleAskCli(body, options) {
   }
   if (result === null || result === undefined) {
     log("ask timeout");
+    if (!panelQueue.length) restoreStatusSoon();
     return { ok: false, timeout: true };
   }
   if (multi) {
     const picks = Array.isArray(result) ? result : [];
-    if (!picks.length) return { ok: false, timeout: true };
+    if (!picks.length) {
+      if (!panelQueue.length) restoreStatusSoon();
+      return { ok: false, timeout: true };
+    }
     const answers = picks.map((i) => options[i]);
     log("ask answered:", answers.join("、"));
     if (!panelQueue.length) afterAnswer("提问已回复", answers.join("、"));
@@ -1830,6 +1907,7 @@ async function handleAskCli(body, options) {
   const idx = result;
   if (typeof idx !== "number" || idx < 0 || idx >= options.length) {
     log("ask timeout");
+    if (!panelQueue.length) restoreStatusSoon();
     return { ok: false, timeout: true };
   }
   log("ask answered:", options[idx]);
@@ -1879,7 +1957,7 @@ function handleRecording(e) {
     const chunks = [];
     for (const p of parts) {
       const pcm = dec.decode(p);
-      chunks.push(Buffer.from(pcm.buffer ? pcm : pcm));
+      chunks.push(Buffer.isBuffer(pcm) ? pcm : (pcm.buffer ? Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength) : Buffer.from(pcm)));
     }
     let pcmBuf = Buffer.concat(chunks);
     // 最后一帧按 tail 裁掉补零
@@ -1967,14 +2045,16 @@ async function pushImage(buf) {
   const mode = cfg.transport || "auto";
   if (mode === "cloud") return { mode: "cloud", js: await pushCloud(buf) };
   if (mode === "local") return await pushLocal(buf);
-  // auto：本地优先，失败降级云端并冷却
-  if (Date.now() < localCooldownUntil) {
+  // auto：本地优先，仅在已配置云端凭证时才启用冷却与降级云端
+  const hasCloud = !!(cfg.apiKey && cfg.deviceId);
+  if (hasCloud && Date.now() < localCooldownUntil) {
     meta.lastTransport = "cloud";
     return { mode: "cloud", js: await pushCloud(buf) };
   }
   try {
     return await pushLocal(buf);
   } catch (e) {
+    if (!hasCloud) throw e;
     localCooldownUntil = Date.now() + 5 * 60 * 1000;
     log("local unavailable, fallback cloud:", String(e.message || e));
     meta.lastTransport = "cloud";
@@ -2009,8 +2089,7 @@ async function tick() {
   // 天气屏保期间不要推状态页，否则会把天气图盖掉。
   // 屏保的退出由事件驱动（见 /hook 里的 donePage 处理），不靠 tick。
   if (donePage) return;
-  const onlyLocal = cfg.transport === "local";
-  if (!onlyLocal && (!cfg.apiKey || !cfg.deviceId)) return;
+  if (cfg.transport === "cloud" && (!cfg.apiKey || !cfg.deviceId)) return;
   if (Date.now() < meta.nextTry) return;
   // 倒计时期间按分钟刷新即可，避免频繁刷屏
   const gap = timer ? 55 : (meta.lastTransport === "local" ? (cfg.localMinPushSec ?? 20) : cfg.minPushSec);
@@ -2023,8 +2102,8 @@ async function tick() {
   meta.pushing = true;
   meta.dirty = false;
   try {
-    await renderPng(state);
-    const r = await pushImage(fs.readFileSync(OUT_PNG));
+    const pngBuf = await renderPng(state);
+    const r = await pushImage(pngBuf);
     meta.lastPush = Date.now();
     meta.lastHash = fp;
     meta.lastError = "";
@@ -2085,24 +2164,17 @@ function readBody(req, limit = 2 * 1024 * 1024) {
 }
 
 async function apiDevices() {
-  const res = await fetch(CLOUD + "/open/v1/devices", { headers: { "X-API-Key": cfg.apiKey } });
-  const text = await res.text();
-  let js; try { js = JSON.parse(text); } catch { js = { raw: text }; }
-  if (!res.ok || js.code !== 0) throw new Error("HTTP " + res.status + " " + text.slice(0, 200));
+  const js = await fetchCloudJson(CLOUD + "/open/v1/devices", { headers: { "X-API-Key": cfg.apiKey } }, 20000);
   return js.data || [];
 }
 
 async function setSyncInterval(minutes) {
   const url = CLOUD + "/open/v1/devices/" + encodeURIComponent(cfg.deviceId) + "/sync-interval";
-  const res = await fetch(url, {
+  return await fetchCloudJson(url, {
     method: "PUT",
     headers: { "X-API-Key": cfg.apiKey, "Content-Type": "application/json" },
     body: JSON.stringify({ syncInterval: minutes }),
-  });
-  const text = await res.text();
-  let js; try { js = JSON.parse(text); } catch { js = { raw: text }; }
-  if (!res.ok || js.code !== 0) throw new Error("HTTP " + res.status + " " + text.slice(0, 200));
-  return js;
+  }, 20000);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -2119,12 +2191,9 @@ const server = http.createServer(async (req, res) => {
       // 只有用户真的在会话里发言才撤面板。
       // 注意不能用 Stop：Stop 是助手每轮回复结束时触发的，会在提问刚推出时把自己取消掉。
       const nev = normEvent(ev);
-      // 有新动作就退出天气屏保，回到状态页
-      if (donePage && (nev === "UserPromptSubmit" || nev === "AgentThinking" || nev === "PreToolUse" || nev === "PermissionRequest" || nev === "SessionStart")) {
-        log("done page dismissed by", nev);
-        donePage = null;
-        clearTimeout(donePageTimer);
-        donePageTimer = null;
+      // 有新动作就退出天气屏保（并取消待触发的天气延迟定时器），回到状态页
+      if (nev === "UserPromptSubmit" || nev === "AgentThinking" || nev === "PreToolUse" || nev === "PermissionRequest" || nev === "SessionStart") {
+        cancelDonePage(nev);
       }
       if (nev === "UserPromptSubmit") {
         // 按会话归属撤：A 会话提问时，在 B 会话打字不会撤掉 A 的问题
@@ -2133,18 +2202,18 @@ const server = http.createServer(async (req, res) => {
         cancelChoice(nev, sid);
         cancelSurvey(nev, sid);
         // 提问提醒页同理：只有发起提问的那个会话回答了才退出
-        if (askNotice && (!askNotice.sessionId || !sid || askNotice.sessionId === sid)) {
+        if (askNotice && (!askNotice.sessionId || (sid && askNotice.sessionId === sid))) {
           hideAskNotice("UserPromptSubmit");
         }
       }
       // 一轮结束（Stop）也说明提问已经被处理掉了，提醒页该退场
       if (nev === "Stop" && askNotice) {
         const sid = body.session_id || "";
-        if (!askNotice.sessionId || !sid || askNotice.sessionId === sid) hideAskNotice("Stop");
+        if (askNotice && (!askNotice.sessionId || (sid && askNotice.sessionId === sid))) hideAskNotice("Stop");
       }
       if (nev === "SessionEnd" && askNotice) {
         const sid = body.session_id || "";
-        if (!askNotice.sessionId || !sid || askNotice.sessionId === sid) hideAskNotice("SessionEnd");
+        if (askNotice && (!askNotice.sessionId || (sid && askNotice.sessionId === sid))) hideAskNotice("SessionEnd");
       }
       applyEvent(ev, body, agentHint);
       markDirty();
@@ -2172,7 +2241,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (req.method === "POST") {
         const body = JSON.parse((await readBody(req)) || "{}");
-        if (body.balance) { cfg.balance = { ...(cfg.balance || {}), ...body.balance }; saveConfig(); }
+        if (body.balance) { cfg.balance = { ...(cfg.balance || {}), ...body.balance }; saveConfig(); invalidateBalanceCache(); }
         if (body.value !== undefined) { setManualBalance(cfg, Number(body.value), body.granted !== undefined ? Number(body.granted) : null); saveConfig(); }
         await refreshBalance();
         await refreshCost();
@@ -2182,18 +2251,23 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (u.pathname === "/page") {
-      if (req.method === "GET") return json(res, 200, { ok: true, page: currentPage, pages: PAGES });
+      if (req.method === "GET") {
+        const pm = resolvePageMeta(getShownSessions());
+        return json(res, 200, { ok: true, page: pm.page, pages: pm.totalPages });
+      }
       if (req.method === "POST") {
         const body = JSON.parse((await readBody(req)) || "{}");
         const n = Number(body.index);
-        if (Number.isInteger(n) && n >= 0 && n < PAGES) {
+        const pm = resolvePageMeta(getShownSessions());
+        if (Number.isInteger(n) && n >= 0 && n < pm.totalPages) {
+          cancelDonePage("api /page");
           currentPage = n;
           idleReleased = false;
           lastActiveAt = Date.now();
           await pushNow(0);
-          return json(res, 200, { ok: true, page: currentPage });
+          return json(res, 200, { ok: true, page: currentPage, pages: pm.totalPages });
         }
-        return json(res, 400, { ok: false, error: "index 需在 0~" + (PAGES - 1) });
+        return json(res, 400, { ok: false, error: "index 需在 0~" + (pm.totalPages - 1) });
       }
     }
 
@@ -2264,7 +2338,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && u.pathname === "/config") {
       const body = JSON.parse((await readBody(req)) || "{}");
       for (const k of ["apiKey", "deviceId", "pageId", "minPushSec", "python", "port", "syncInterval", "idleResetMin", "transport", "deviceIp", "localFormat", "localMinPushSec", "permissionWaitSec", "askQuestionWaitSec", "doneKeepSec", "soundEnabled", "timerWarnSec", "askOnPanel", "askNoticeOnPanel", "doneSound", "soundVolume",
-        "donePage", "donePageSec", "donePageDelaySec", "weatherLang", "weatherCity", "weatherQuery", "weatherTtlSec"]) {
+        "donePage", "donePageSec", "donePageDelaySec", "weatherLang", "weatherCity", "weatherQuery", "weatherTtlSec",
+        "localEngine", "sdkBridgePath", "listenDeviceRequests", "idleReleaseSec", "donePageHoldSec", "cloudPageId", "cloudWeatherEnabled", "cloudWeatherIntervalMin"]) {
         if (body[k] !== undefined) cfg[k] = body[k];
       }
       saveConfig();
@@ -2288,18 +2363,30 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && u.pathname === "/push") {
+      for (let i = 0; i < 200 && meta.pushing; i++) await sleep(100);
+      if (meta.pushing) return json(res, 409, { ok: false, error: "推送进行中，请稍后重试" });
+      cancelDonePage("manual /push");
       idleReleased = false;
       lastActiveAt = Date.now();
       meta.lastHash = "";
       meta.lastPush = 0;
-      const state = compose();
-      await renderPng(state);
-      const r = await pushImage(fs.readFileSync(OUT_PNG));
-      meta.lastPush = Date.now();
-      meta.lastHash = fingerprint(state);
-      meta.lastError = "";
-      log("push ok (manual)", r.mode, state.status, "|", state.activity);
-      return json(res, 200, { ok: true, result: r });
+      meta.pushing = true;
+      try {
+        const state = compose();
+        const pngBuf = await renderPng(state);
+        const r = await pushImage(pngBuf);
+        meta.lastPush = Date.now();
+        meta.lastHash = fingerprint(state);
+        meta.lastError = "";
+        log("push ok (manual)", r.mode, state.status, "|", state.activity);
+        return json(res, 200, { ok: true, result: r });
+      } finally {
+        meta.pushing = false;
+        if (pushAgainImmediate) {
+          pushAgainImmediate = false;
+          setTimeout(() => { pushNow(0).catch(() => {}); }, 30);
+        }
+      }
     }
 
     // 手动把天气图推到云端墨卡（电脑关机后仍显示）
@@ -2330,9 +2417,9 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && u.pathname === "/preview") {
       const state = compose();
-      await renderPng(state);
+      const pngBuf = await renderPng(state, { writeBoard: false });
       res.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "no-store" });
-      return res.end(fs.readFileSync(OUT_PNG));
+      return res.end(pngBuf);
     }
 
     res.writeHead(404).end("not found");
@@ -2342,12 +2429,23 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+function removeOwnPidFile() {
+  try {
+    const cur = fs.readFileSync(PID_PATH, "utf8").trim();
+    if (cur === String(process.pid)) fs.unlinkSync(PID_PATH);
+  } catch {}
+}
+
 server.on("error", (e) => {
   if (e.code === "EADDRINUSE") { log("port", cfg.port, "already in use, exiting"); process.exit(0); }
   log("server error", String(e.message || e));
   process.exit(1);
 });
 server.listen(cfg.port, "127.0.0.1", () => {
+  try { fs.writeFileSync(PID_PATH, String(process.pid), "utf8"); } catch {}
+  process.on("exit", removeOwnPidFile);
+  process.on("SIGINT", () => { removeOwnPidFile(); process.exit(0); });
+  process.on("SIGTERM", () => { removeOwnPidFile(); process.exit(0); });
   log("listening on", cfg.port, "configured=" + !!(cfg.apiKey && cfg.deviceId), "localEngine=" + (cfg.localEngine || "node"));
   // 3.7.5+ 官方 SDK 支持 UDP 32343 设备主动连接管理端
   if ((cfg.localEngine || "node") === "sdk" && cfg.listenDeviceRequests !== false) {
@@ -2390,9 +2488,9 @@ server.listen(cfg.port, "127.0.0.1", () => {
       ? Number(cfg.donePageHoldSec ?? 300)
       : Number(cfg.idleReleaseSec ?? 120);
     if (Date.now() - lastActiveAt > idleSec * 1000) {
-      donePage = null;
-      clearTimeout(donePageTimer);
-      donePageTimer = null;
+      cancelDonePage("idle release");
+      clearTimeout(choiceResultRevertTimer);
+      choiceResultRevertTimer = null;
       idleReleased = true;
       meta.dirty = false;
       dropLink("idle release: 空闲 " + idleSec + "s，交还设备回本地页");

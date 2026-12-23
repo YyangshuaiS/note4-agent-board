@@ -130,19 +130,35 @@ fn spawn_event_loop(
         loop {
             match device.next_event().await {
                 Ok(Some(Event::Key { key, action })) => {
+                    if state.lock().await.session_gen != gen_id {
+                        break;
+                    }
                     emit(
                         &out,
                         json!({
                             "event": "key",
+                            "session_gen": gen_id,
                             "key": key_str(key),
                             "action": action_str(action),
                         }),
                     );
                 }
                 Ok(Some(Event::RecordingStarted)) => {
-                    emit(&out, json!({ "event": "record_start" }));
+                    if state.lock().await.session_gen != gen_id {
+                        break;
+                    }
+                    emit(
+                        &out,
+                        json!({
+                            "event": "record_start",
+                            "session_gen": gen_id,
+                        }),
+                    );
                 }
                 Ok(Some(Event::RecordingFinished { audio, reason })) => {
+                    if state.lock().await.session_gen != gen_id {
+                        break;
+                    }
                     let (pcm_b64, samples_len) = match audio {
                         Some(clip) => {
                             let mut bytes = Vec::with_capacity(clip.samples.len() * 2);
@@ -157,6 +173,7 @@ fn spawn_event_loop(
                         &out,
                         json!({
                             "event": "record_end",
+                            "session_gen": gen_id,
                             "pcm_base64": pcm_b64,
                             "samples": samples_len,
                             "reason": recording_end_str(reason),
@@ -164,43 +181,69 @@ fn spawn_event_loop(
                     );
                 }
                 Ok(Some(Event::Disconnected { reason })) => {
-                    {
+                    let is_current = {
                         let mut st = state.lock().await;
                         if st.session_gen == gen_id {
                             st.device = None;
+                            true
+                        } else {
+                            false
                         }
+                    };
+                    if is_current {
+                        emit(
+                            &out,
+                            json!({
+                                "event": "disconnected",
+                                "session_gen": gen_id,
+                                "reason": disconnect_reason_str(reason),
+                            }),
+                        );
                     }
-                    emit(
-                        &out,
-                        json!({
-                            "event": "disconnected",
-                            "reason": disconnect_reason_str(reason),
-                        }),
-                    );
                     break;
                 }
                 Ok(None) => {
-                    let mut st = state.lock().await;
-                    if st.session_gen == gen_id {
-                        st.device = None;
-                    }
-                    emit(&out, json!({ "event": "disconnected", "reason": "closed" }));
-                    break;
-                }
-                Err(err) => {
-                    {
+                    let is_current = {
                         let mut st = state.lock().await;
                         if st.session_gen == gen_id {
                             st.device = None;
+                            true
+                        } else {
+                            false
                         }
+                    };
+                    if is_current {
+                        emit(
+                            &out,
+                            json!({
+                                "event": "disconnected",
+                                "session_gen": gen_id,
+                                "reason": "closed",
+                            }),
+                        );
                     }
-                    emit(
-                        &out,
-                        json!({
-                            "event": "disconnected",
-                            "reason": format!("error: {err}"),
-                        }),
-                    );
+                    break;
+                }
+                Err(err) => {
+                    let is_current = {
+                        let mut st = state.lock().await;
+                        if st.session_gen == gen_id {
+                            st.device = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if is_current {
+                        emit(
+                            &out,
+                            json!({
+                                "event": "disconnected",
+                                "session_gen": gen_id,
+                                "reason": format!("error: {err}"),
+                            }),
+                        );
+                    }
                     break;
                 }
             }
@@ -220,6 +263,7 @@ async fn handle_command(
         "connect" => {
             let prev = {
                 let mut st = state.lock().await;
+                st.session_gen += 1;
                 st.device.take()
             };
             if let Some(old) = prev {
@@ -232,13 +276,16 @@ async fn handle_command(
             match Device::open(opts).await {
                 Ok(dev) => {
                     let dev = Arc::new(dev);
-                    let info = device_info_json(&dev);
+                    let mut info = device_info_json(&dev);
                     let gen_id = {
                         let mut st = state.lock().await;
                         st.session_gen += 1;
                         st.device = Some(dev.clone());
                         st.session_gen
                     };
+                    if let Some(obj) = info.as_object_mut() {
+                        obj.insert("session_gen".to_string(), json!(gen_id));
+                    }
                     spawn_event_loop(dev, gen_id, state, out.clone());
                     emit_ok(&out, req.id, info);
                 }
@@ -423,13 +470,16 @@ async fn handle_command(
                                     match request.accept(client_name.clone()).await {
                                         Ok(dev) => {
                                             let dev = Arc::new(dev);
-                                            let info = device_info_json(&dev);
+                                            let mut info = device_info_json(&dev);
                                             let gen_id = {
                                                 let mut st = state_bg.lock().await;
                                                 st.session_gen += 1;
                                                 st.device = Some(dev.clone());
                                                 st.session_gen
                                             };
+                                            if let Some(obj) = info.as_object_mut() {
+                                                obj.insert("session_gen".to_string(), json!(gen_id));
+                                            }
                                             spawn_event_loop(
                                                 dev,
                                                 gen_id,
@@ -441,6 +491,7 @@ async fn handle_command(
                                                 json!({
                                                     "event": "accepted",
                                                     "address": addr,
+                                                    "session_gen": gen_id,
                                                     "device": info,
                                                 }),
                                             );
@@ -458,6 +509,7 @@ async fn handle_command(
                                     }
                                 }
                                 Err(err) => {
+                                    state_bg.lock().await.listener_started = false;
                                     emit(
                                         &out_bg,
                                         json!({
@@ -469,6 +521,7 @@ async fn handle_command(
                                 }
                             }
                         }
+                        state_bg.lock().await.listener_started = false;
                     });
                     emit_ok(&out, req.id, json!({ "listening": true, "port": 32343 }));
                 }

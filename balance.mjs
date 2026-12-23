@@ -1,4 +1,5 @@
 // 余额与花费：支持 manual / http / command 三种来源
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
@@ -8,6 +9,26 @@ const DIR = path.dirname(fileURLToPath(import.meta.url));
 const CACHE = path.join(DIR, "cache", "balance.json");
 const HISTORY = path.join(DIR, "cache", "balance-history.json");
 const TZ = "Asia/Shanghai";
+
+function ensureCacheDir() {
+  fs.mkdirSync(path.dirname(CACHE), { recursive: true });
+}
+
+export function invalidateBalanceCache() {
+  try { fs.unlinkSync(CACHE); } catch {}
+}
+
+function configFingerprint(b) {
+  const parts = [
+    b.source,
+    b.apiUrl || "",
+    b.url || "",
+    b.command || "",
+    JSON.stringify(b.args || []),
+    b.apiKey || "",
+  ];
+  return crypto.createHash("sha256").update(parts.join("\0")).digest("hex");
+}
 
 function todayKey(ts = Date.now()) {
   return new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", day: "2-digit", timeZone: TZ }).format(new Date(ts));
@@ -27,6 +48,7 @@ function saveHistory(h) {
   if (keys.length > 35) {
     for (const k of keys.slice(0, keys.length - 35)) delete h.days[k];
   }
+  ensureCacheDir();
   fs.writeFileSync(HISTORY, JSON.stringify(h, null, 2), "utf8");
 }
 
@@ -34,7 +56,7 @@ function saveHistory(h) {
  * 根据官方 /user/balance 实时余额变化精确记账（误差 <= 0.01 元）。
  * 余额下降计入当日消费；余额上升视为充值/赠金，仅刷新基准不倒扣。
  */
-function recordBalanceSample(totalBal, currency = "¥") {
+function recordBalanceSample(totalBal, currency = "¥", accountKey = "") {
   if (totalBal == null || !Number.isFinite(totalBal)) return null;
   const day = todayKey();
   const h = loadHistory();
@@ -43,14 +65,25 @@ function recordBalanceSample(totalBal, currency = "¥") {
   }
   const rec = h.days[day];
   rec.currency = currency;
-  if (h.lastBalance != null && Number.isFinite(h.lastBalance)) {
-    const delta = +(h.lastBalance - totalBal).toFixed(4);
-    if (delta > 0 && delta < 5000) {
-      rec.spent = +(Number(rec.spent || 0) + delta).toFixed(4);
+  const switched = (h.accountKey && accountKey && h.accountKey !== accountKey)
+    || (h.lastCurrency && h.lastCurrency !== currency);
+  if (switched) {
+    rec.lastBalance = totalBal;
+    h.lastBalance = totalBal;
+    h.accountKey = accountKey;
+    h.lastCurrency = currency;
+  } else {
+    if (h.lastBalance != null && Number.isFinite(h.lastBalance)) {
+      const delta = +(h.lastBalance - totalBal).toFixed(4);
+      if (delta > 0 && delta < 5000) {
+        rec.spent = +(Number(rec.spent || 0) + delta).toFixed(4);
+      }
     }
+    rec.lastBalance = totalBal;
+    h.lastBalance = totalBal;
+    if (accountKey) h.accountKey = accountKey;
+    h.lastCurrency = currency;
   }
-  rec.lastBalance = totalBal;
-  h.lastBalance = totalBal;
   h.lastDay = day;
   saveHistory(h);
   return getBalanceLedger();
@@ -207,6 +240,7 @@ export function loadBalanceConfig(cfg) {
 
 export function setManualBalance(cfg, value, granted) {
   cfg.balance = { ...(cfg.balance || {}), source: "manual", value, granted: granted ?? null, updatedAt: Date.now() };
+  ensureCacheDir();
   fs.writeFileSync(CACHE, JSON.stringify({ value, granted: granted ?? null, updatedAt: Date.now() }), "utf8");
   return cfg.balance;
 }
@@ -217,11 +251,12 @@ export async function readBalance(cfg) {
   if (b.source === "manual") {
     return { label: b.label, currency: b.currency, value: num(b.value), granted: num(b.granted), at: b.updatedAt, stale: false };
   }
+  const fp = configFingerprint(b);
   // 缓存（默认最多 120 秒，确保余额差值记账足够实时）
   const ttl = Math.min(Number(b.ttlSec || 120), 120);
   try {
     const c = JSON.parse(fs.readFileSync(CACHE, "utf8"));
-    if (c.at && Date.now() - c.at < ttl * 1000) {
+    if (c.at && c.configKey === fp && Date.now() - c.at < ttl * 1000) {
       return {
         label: b.label,
         currency: c.currency || b.currency,
@@ -239,8 +274,9 @@ export async function readBalance(cfg) {
       : b.source === "deepseek" ? await fromDeepSeek(b)
       : await fromCommand(b);
     const currency = r.currency || b.currency;
-    const ledger = b.source === "deepseek" ? recordBalanceSample(r.value, currency) : null;
-    const out = { value: r.value, granted: r.granted, toppedUp: r.toppedUp ?? null, currency, at: Date.now() };
+    const ledger = b.source === "deepseek" ? recordBalanceSample(r.value, currency, fp) : null;
+    const out = { value: r.value, granted: r.granted, toppedUp: r.toppedUp ?? null, currency, at: Date.now(), configKey: fp };
+    ensureCacheDir();
     fs.writeFileSync(CACHE, JSON.stringify(out), "utf8");
     return { label: b.label, currency, value: r.value, granted: r.granted, toppedUp: r.toppedUp ?? null, at: out.at, ledger, stale: false };
   } catch (e) {

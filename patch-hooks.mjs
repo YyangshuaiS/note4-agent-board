@@ -9,26 +9,34 @@ const HOOK = path.join(DIR, "hook.mjs");
 const EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "PermissionRequest", "Stop", "SessionEnd"];
 const MARK = "hook.mjs";
 
-const raw = fs.readFileSync(SETTINGS, "utf8");
-const cfg = JSON.parse(raw);
-const backup = SETTINGS + ".note4-backup-" + new Date().toISOString().replace(/[:.]/g, "-");
-fs.writeFileSync(backup, raw, "utf8");
+let cfg = {};
+let backup = null;
+fs.mkdirSync(path.dirname(SETTINGS), { recursive: true });
+if (fs.existsSync(SETTINGS)) {
+  const raw = fs.readFileSync(SETTINGS, "utf8");
+  cfg = JSON.parse(raw);
+  backup = SETTINGS + ".note4-backup-" + new Date().toISOString().replace(/[:.]/g, "-");
+  fs.writeFileSync(backup, raw, "utf8");
+}
 
 cfg.hooks = cfg.hooks || {};
 let added = 0;
+let updated = 0;
 for (const ev of EVENTS) {
   cfg.hooks[ev] = cfg.hooks[ev] || [];
   const before = cfg.hooks[ev].length;
   cfg.hooks[ev] = cfg.hooks[ev].filter((g) =>
-    !(g.hooks || []).some((h) => String(h.command || "").includes(MARK))
+    !(g.hooks || []).some((h) => String(h.command || "").includes(MARK) || (Array.isArray(h.args) && h.args.some((a) => String(a || "").includes(MARK))))
   );
+  const afterFilter = cfg.hooks[ev].length;
   cfg.hooks[ev].push({
     matcher: "",
-    hooks: [{ type: "command", command: process.execPath, args: [HOOK, ev], timeout: ev === "PermissionRequest" ? 75 : (ev === "PreToolUse" ? 330 : 10) }],
+    hooks: [{ type: "command", command: `"${process.execPath}" "${HOOK}" ${ev}`, timeout: ev === "PermissionRequest" ? 75 : (ev === "PreToolUse" ? 330 : 10) }],
   });
-  if (before !== cfg.hooks[ev].length - 1) added++;
+  if (afterFilter === before) added++;
+  else updated++;
 }
 fs.writeFileSync(SETTINGS, JSON.stringify(cfg, null, 2), "utf8");
-console.log("backup:", backup);
-console.log("added hook groups:", added);
+if (backup) console.log("backup:", backup);
+console.log("added hook groups:", added, "updated hook groups:", updated);
 console.log("events now:", Object.keys(cfg.hooks).join(", "));

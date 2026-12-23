@@ -1,6 +1,7 @@
 // ZECTRIX LAN v1 本地推送客户端（纯 Node 实现，无需 Rust SDK）
 import dgram from "node:dgram";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -9,6 +10,35 @@ import { Encoder } from "@evan/opus";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
+let packSeq = 0;
+
+function resolvePython(explicit) {
+  if (explicit) return explicit;
+  try {
+    const py = JSON.parse(fs.readFileSync(path.join(DIR, "config.json"), "utf8")).python;
+    if (py) return py;
+  } catch {}
+  return "python";
+}
+
+function broadcastAddresses() {
+  const hosts = new Set(["255.255.255.255"]);
+  const ifaces = os.networkInterfaces();
+  for (const addrs of Object.values(ifaces)) {
+    for (const a of addrs || []) {
+      if (a.internal || (a.family !== "IPv4" && a.family !== 4)) continue;
+      if (!a.address || !a.netmask) continue;
+      const ip = a.address.split(".").map(Number);
+      const mask = a.netmask.split(".").map(Number);
+      if (ip.length !== 4 || mask.length !== 4) continue;
+      if (ip.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) continue;
+      if (mask.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) continue;
+      const bcast = ip.map((n, i) => (n | (~mask[i] & 0xff)) & 0xff).join(".");
+      hosts.add(bcast);
+    }
+  }
+  return [...hosts];
+}
 
 export const KIND = {
   INFO: 1, CONNECT: 2, PING: 3, CLOSE: 4,
@@ -47,7 +77,7 @@ function codeOf(body) {
 const CODE_MSG = { 1: "设备忙", 2: "参数或格式被拒绝", 3: "连接已断开", 4: "设备失败", 5: "结果未知" };
 
 export class LocalClient {
-  constructor(ip, port = 32342, handlers = {}) {
+  constructor(ip, port = 32342, handlers = {}, options = {}) {
     this.ip = ip;
     this.port = port;
     this.socket = dgram.createSocket("udp4");
@@ -56,6 +86,7 @@ export class LocalClient {
     this.closed = false;
     this.log = [];
     this.handlers = handlers;      // { onKey, onAudioStart, onAudioData, onAudioEnd, onClose }
+    this.python = options.python || "";
     this.heartbeat = null;
     this.lastAck = Date.now();
     this.recording = null;
@@ -63,9 +94,33 @@ export class LocalClient {
 
   _note(msg) { this.log.push(msg); }
 
+  _cleanup(reason = "连接已关闭", notifyClose = false) {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.heartbeat) { clearInterval(this.heartbeat); this.heartbeat = null; }
+    for (const [, waiter] of this.pending) {
+      clearTimeout(waiter.timer);
+      try { waiter.reject(new Error(reason)); } catch {}
+    }
+    this.pending.clear();
+    try { this.socket.close(); } catch {}
+    if (notifyClose && this.handlers?.onClose) {
+      try { this.handlers.onClose(reason); } catch {}
+    }
+  }
+
   openSocket() {
     return new Promise((resolve, reject) => {
-      this.socket.on("error", (e) => { this.closed = true; reject(e); });
+      let opened = false;
+      this.socket.on("error", (e) => {
+        if (!opened) {
+          this.closed = true;
+          try { this.socket.close(); } catch {}
+          reject(e);
+        } else {
+          this._cleanup("socket_error: " + (e.message || e), true);
+        }
+      });
       this.socket.on("message", (buf) => {
         const p = decode(buf);
         if (!p) return;
@@ -91,7 +146,7 @@ export class LocalClient {
         }
         this._dispatch(p);
       });
-      this.socket.connect(this.port, this.ip, () => resolve());
+      this.socket.connect(this.port, this.ip, () => { opened = true; resolve(); });
     });
   }
 
@@ -124,8 +179,8 @@ export class LocalClient {
 
   async request(kind, seq, body, { timeoutMs = 4000, retries = 2, connection } = {}) {
     if (this.closed) throw new Error("连接已关闭");
+    if (connection === undefined && this.conn === 0n) throw new Error("尚未取得连接号");
     const connOut = connection === undefined ? this.conn : connection;
-    if (connOut === 0) throw new Error("尚未取得连接号");
     const packet = encode(kind, connOut, seq, body);
     const deadline = Date.now() + timeoutMs;
     let delay = 900;
@@ -254,19 +309,68 @@ export class LocalClient {
   async pushImage(pngBuffer, format = "gray16", palette = null) {
     const code = FORMAT_CODE[format];
     if (!code) throw new Error("未知格式 " + format);
-    const binPath = path.join(DIR, "cache", "pack-" + process.pid + ".bin");
-    const tmpPng = path.join(DIR, "cache", "pack-" + process.pid + ".png");
-    fs.writeFileSync(tmpPng, pngBuffer);
-    const py = JSON.parse(fs.readFileSync(path.join(DIR, "config.json"), "utf8")).python;
+    const cacheDir = path.join(DIR, "cache");
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const seq = ++packSeq;
+    const tmpPng = path.join(cacheDir, `pack-${process.pid}-${seq}.png`);
+    const binPath = path.join(cacheDir, `pack-${process.pid}-${seq}.bin`);
+    const errPath = path.join(cacheDir, `pack-${process.pid}-${seq}.err.log`);
+    const py = resolvePython(this.python);
     const palJson = palette ? JSON.stringify({ gray16: palette.gray16, gray4: palette.gray4 }) : "";
-    await new Promise((resolve, reject) => {
-      const p = spawn(py, [path.join(DIR, "pack.py"), tmpPng, binPath, format, palJson], { windowsHide: true });
-      let err = "";
-      p.stderr.on("data", (d) => (err += d.toString()));
-      p.on("error", reject);
-      p.on("close", (c) => (c === 0 ? resolve() : reject(new Error("打包失败: " + err.slice(0, 300)))));
-    });
-    const data = fs.readFileSync(binPath);
+    let data;
+    let fd = null;
+    try {
+      fs.writeFileSync(tmpPng, pngBuffer);
+      try { fd = fs.openSync(errPath, "w"); } catch {}
+      await new Promise((resolve, reject) => {
+        let settled = false;
+        const closeFd = () => {
+          if (fd !== null) {
+            try { fs.closeSync(fd); } catch {}
+            fd = null;
+          }
+        };
+        const finish = (fn, val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          closeFd();
+          fn(val);
+        };
+        let p;
+        try {
+          p = spawn(py, [path.join(DIR, "pack.py"), tmpPng, binPath, format, palJson], {
+            windowsHide: true,
+            stdio: ["ignore", "ignore", fd === null ? "ignore" : fd],
+          });
+        } catch (e) {
+          closeFd();
+          return reject(e);
+        }
+        const timer = setTimeout(() => {
+          try { p.kill(); } catch {}
+          finish(reject, new Error("打包超时"));
+        }, 30000);
+        p.on("error", (e) => finish(reject, e));
+        p.on("close", (c) => {
+          if (settled) return;
+          closeFd();
+          if (c === 0) return finish(resolve);
+          let err = "";
+          try { err = fs.readFileSync(errPath, "utf8").slice(0, 300); } catch {}
+          finish(reject, new Error("打包失败: " + (err || ("exit " + c))));
+        });
+      });
+      data = fs.readFileSync(binPath);
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch {}
+        fd = null;
+      }
+      for (const f of [tmpPng, binPath, errPath]) {
+        try { fs.unlinkSync(f); } catch {}
+      }
+    }
     if (data.length > 65535) throw new Error("压缩后超出容量: " + data.length);
 
     const begin = Buffer.alloc(3);
@@ -292,12 +396,14 @@ export class LocalClient {
     const deadline = Date.now() + 30000;
     let refreshDeadline = deadline;
     while (true) {
+      if (this.closed) throw new Error("连接已关闭");
       const body = Buffer.alloc(4);
       body.writeUInt32BE(imageId >>> 0, 0);
       let p;
       try {
         p = await this.request(KIND.IMAGE_STATUS, this._nextQuery(), body, { timeoutMs: 2500, retries: 1 });
       } catch (e) {
+        if (this.closed) throw new Error("连接已关闭");
         p = null;
       }
       if (p && p.body.length === 10) {
@@ -363,8 +469,9 @@ export class LocalClient {
     }
     if (!frames.length) throw new Error("空音频");
     const tail = ((pcm.length - 1) % 960) + 1;
+    const vol = Math.max(0, Math.min(100, Number.isFinite(Number(volume)) ? Math.round(Number(volume)) : 70));
     const id = this._nextControl();
-    await this.request(KIND.AUDIO_BEGIN, id, Buffer.from([volume]), { timeoutMs: 6000 });
+    await this.request(KIND.AUDIO_BEGIN, id, Buffer.from([vol]), { timeoutMs: 6000 });
 
     const start = Date.now();
     for (let i = 0; i < frames.length; i++) {
@@ -388,16 +495,9 @@ export class LocalClient {
     if (this.closed) return;
     if (this.heartbeat) { clearInterval(this.heartbeat); this.heartbeat = null; }
     try {
-      await this.request(KIND.CLOSE, 3, Buffer.from([0]), { timeoutMs: 2000, retries: 0 });
+      await this.request(KIND.CLOSE, this._nextControl(), Buffer.from([0]), { timeoutMs: 2000, retries: 0 });
     } catch {}
-    this.closed = true;
-    // 清理所有残留的超时器，避免关闭 socket 后定时器触发悬空 reject
-    for (const [, waiter] of this.pending) {
-      clearTimeout(waiter.timer);
-      try { waiter.reject(new Error("连接已关闭")); } catch {}
-    }
-    this.pending.clear();
-    try { this.socket.close(); } catch {}
+    this._cleanup("连接已关闭", false);
   }
 }
 
@@ -406,10 +506,12 @@ export function discoverDevices(timeoutMs = 3000) {
   return new Promise((resolve) => {
     const sock = dgram.createSocket({ type: "udp4", reuseAddr: true });
     const out = new Map();
+    sock.on("error", () => {});
     sock.on("message", (buf, rinfo) => {
       const p = decode(buf);
-      if (!p || p.body.length < 3) return;
+      if (!p || p.kind !== (KIND.INFO | 0x80) || p.body.length < 3) return;
       const idLen = p.body[2];
+      if (p.body.length < 3 + idLen) return;
       const id = p.body.subarray(3, 3 + idLen).toString("utf8");
       out.set(rinfo.address, { ip: rinfo.address, id, busy: p.body[1] !== 0 });
     });
@@ -417,7 +519,7 @@ export function discoverDevices(timeoutMs = 3000) {
       try {
         sock.setBroadcast(true);
         const pkt = encode(KIND.INFO, 0, 1, Buffer.alloc(0));
-        for (const host of ["255.255.255.255", "192.168.3.255"]) {
+        for (const host of broadcastAddresses()) {
           try { sock.send(pkt, 32342, host); } catch {}
         }
       } catch {}

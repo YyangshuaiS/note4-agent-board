@@ -36,40 +36,86 @@ class BridgeDaemon {
     this.activeHandlers = null;
     this.onAccepted = null;
     this.readyPromise = null;
+    this._onReady = null;
+    this._onStartErr = null;
+    this._stderrTail = "";
   }
 
   ensureStarted() {
     if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
       return this.readyPromise;
     }
-    this.proc = spawn(this.binPath, [], {
+    const p = spawn(this.binPath, [], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
+    this.proc = p;
+    this._stderrTail = "";
+
+    p.stderr?.on("data", (chunk) => {
+      this._stderrTail = (this._stderrTail + chunk.toString("utf8")).slice(-1024);
+    });
+
+    p.stdin?.on("error", (err) => {
+      if (this.proc !== p) return;
+      this._failAll(new Error("SDK bridge stdin 错误: " + err.message));
+    });
+
     this.readyPromise = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("SDK bridge 启动超时")), 10000);
+      const timer = setTimeout(() => {
+        const cur = this.proc;
+        this._onReady = null;
+        this._onStartErr = null;
+        if (this.proc === p) {
+          this.proc = null;
+          try { this.rl?.close(); } catch {}
+          this.rl = null;
+          this.readyPromise = null;
+        }
+        try { (cur || p)?.kill(); } catch {}
+        reject(new Error("SDK bridge 启动超时"));
+      }, 10000);
       this._onReady = () => { clearTimeout(timer); resolve(); };
       this._onStartErr = (e) => { clearTimeout(timer); reject(e); };
     });
 
-    this.proc.on("error", (err) => {
-      if (this._onStartErr) { const fn = this._onStartErr; this._onStartErr = null; fn(err); }
+    p.on("error", (err) => {
+      if (this.proc !== p) return;
+      this.proc = null;
+      this.rl = null;
+      this.readyPromise = null;
+      if (this._onStartErr) {
+        const fn = this._onStartErr;
+        this._onStartErr = null;
+        this._onReady = null;
+        fn(err);
+      }
       this._failAll(new Error("SDK bridge 进程错误: " + err.message));
     });
 
-    this.proc.on("exit", (code, sig) => {
-      const msg = "SDK bridge 退出 code=" + code + " sig=" + sig;
-      if (this._onStartErr) { const fn = this._onStartErr; this._onStartErr = null; fn(new Error(msg)); }
+    p.on("exit", (code, sig) => {
+      if (this.proc !== p) return;
+      const tail = this._stderrTail.trim();
+      const msg = "SDK bridge 退出 code=" + code + " sig=" + sig + (tail ? " stderr=" + tail : "");
+      this.proc = null;
+      this.rl = null;
+      this.readyPromise = null;
+      if (this._onStartErr) {
+        const fn = this._onStartErr;
+        this._onStartErr = null;
+        this._onReady = null;
+        fn(new Error(msg));
+      }
       this._failAll(new Error(msg));
       if (this.activeHandlers?.onClose) {
         try { this.activeHandlers.onClose("bridge_exit"); } catch {}
       }
-      this.proc = null;
-      this.rl = null;
     });
 
-    this.rl = readline.createInterface({ input: this.proc.stdout });
-    this.rl.on("line", (line) => {
+    const rl = readline.createInterface({ input: p.stdout });
+    this.rl = rl;
+    rl.on("line", (line) => {
+      if (this.proc !== p) return;
       const trimmed = line.trim();
       if (!trimmed) return;
       let msg;
@@ -98,6 +144,15 @@ class BridgeDaemon {
 
       const h = this.activeHandlers;
       if (!h) return;
+      if (
+        (msg.event === "key" || msg.event === "record_start" || msg.event === "record_end" || msg.event === "disconnected") &&
+        msg.session_gen !== undefined &&
+        msg.session_gen !== null &&
+        h.sessionGen != null &&
+        msg.session_gen !== h.sessionGen
+      ) {
+        return;
+      }
       if (msg.event === "key" && h.onKey) {
         try { h.onKey({ key: msg.key, action: msg.action, at: Date.now() }); } catch {}
       } else if (msg.event === "record_start" && h.onRecordStart) {
@@ -115,6 +170,26 @@ class BridgeDaemon {
     });
 
     return this.readyPromise;
+  }
+
+  shutdown() {
+    const p = this.proc;
+    const rl = this.rl;
+    const startErr = this._onStartErr;
+    this.proc = null;
+    this.rl = null;
+    this.readyPromise = null;
+    this._onReady = null;
+    this._onStartErr = null;
+    this.activeHandlers = null;
+    this.onAccepted = null;
+    try { rl?.close(); } catch {}
+    const err = new Error("SDK bridge 已关闭");
+    if (startErr) {
+      try { startErr(err); } catch {}
+    }
+    this._failAll(err);
+    try { p?.kill(); } catch {}
   }
 
   _failAll(err) {
@@ -151,6 +226,9 @@ let sharedDaemon = null;
 export function getBridgeDaemon(explicitPath) {
   const bin = resolveBridgeBinary(explicitPath);
   if (!sharedDaemon || sharedDaemon.binPath !== bin) {
+    if (sharedDaemon) {
+      sharedDaemon.shutdown();
+    }
     sharedDaemon = new BridgeDaemon(bin);
   }
   return sharedDaemon;
@@ -171,6 +249,7 @@ export class SdkLocalClient {
     this.daemon = getBridgeDaemon(options.bridgePath);
     this._palette = null;
     this.infoCache = null;
+    this.sessionGen = null;
   }
 
   // 从 3.7.5 被动 accept 事件直接包装成已连接客户端
@@ -178,6 +257,7 @@ export class SdkLocalClient {
     this.closed = false;
     this.infoCache = deviceInfo;
     this._palette = deviceInfo?.palette || null;
+    this.sessionGen = deviceInfo?.session_gen ?? null;
     this.daemon.activeHandlers = this._wrapHandlers();
     return {
       id: deviceInfo?.id || "",
@@ -189,8 +269,12 @@ export class SdkLocalClient {
   }
 
   _wrapHandlers() {
+    const self = this;
     const h = this.handlers || {};
     return {
+      get sessionGen() {
+        return self.sessionGen;
+      },
       onKey: h.onKey,
       onRecordStart: h.onRecordStart,
       onRecordEnd: h.onRecordEnd,
@@ -207,11 +291,13 @@ export class SdkLocalClient {
 
   async connect(name = "Claude Board") {
     this.closed = false;
-    this.daemon.activeHandlers = this._wrapHandlers();
+    this.sessionGen = null;
     const target = this.ip
       ? (this.port && this.port !== 32342 ? `${this.ip}:${this.port}` : this.ip)
       : undefined;
     const res = await this.daemon.call("connect", { target, name }, 20000);
+    this.sessionGen = res?.session_gen ?? null;
+    this.daemon.activeHandlers = this._wrapHandlers();
     this.infoCache = res;
     this._palette = res.palette || null;
     return {
